@@ -2,7 +2,7 @@ name: Build CoreCheck APK
 
 on:
   push:
-    branches: [main]
+    branches: [main, master]
   workflow_dispatch:
 
 permissions:
@@ -16,11 +16,35 @@ jobs:
   build:
     name: Build debug APK
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 40
 
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
+
+      - name: Unzip and locate the project
+        shell: bash
+        run: |
+          set -e
+          # 1) If a .zip was uploaded to the repo, extract it into _src
+          ZIP=$(find . -path ./.git -prune -o -type f -iname '*.zip' -print | head -n 1)
+          SEARCH="."
+          if [ -n "$ZIP" ]; then
+            echo "Found zip: $ZIP"
+            mkdir -p _src
+            unzip -q -o "$ZIP" -d _src
+            SEARCH="_src"
+          fi
+          # 2) Find the Gradle project (shallowest settings.gradle.kts / settings.gradle)
+          SETTINGS=$(find "$SEARCH" -path ./.git -prune -o -type f \( -name settings.gradle.kts -o -name settings.gradle \) -print \
+            | awk '{ print length($0) " " $0 }' | sort -n | head -n 1 | cut -d' ' -f2-)
+          if [ -z "$SETTINGS" ]; then
+            echo "No Gradle project found (settings.gradle.kts missing)"; find . -path ./.git -prune -o -print | head -50; exit 1
+          fi
+          ROOT=$(dirname "$SETTINGS")
+          echo "Project root: $ROOT"
+          echo "ROOT=$ROOT" >> "$GITHUB_ENV"
+          ls -la "$ROOT"
 
       - name: Set up JDK 17
         uses: actions/setup-java@v4
@@ -30,16 +54,42 @@ jobs:
 
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.13"
 
-      - name: Make gradlew executable
-        run: chmod +x ./gradlew
+      - name: Fix permissions and line endings
+        shell: bash
+        run: |
+          cd "$ROOT"
+          if [ -f gradlew ]; then
+            sed -i 's/\r$//' gradlew
+            chmod +x gradlew
+          fi
+          # Make sure the Android SDK licenses are accepted
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null 2>&1 || true
 
       - name: Build debug APK
-        run: ./gradlew --no-daemon assembleDebug
+        shell: bash
+        run: |
+          cd "$ROOT"
+          if [ -f gradlew ] && [ -f gradle/wrapper/gradle-wrapper.jar ]; then
+            ./gradlew --no-daemon assembleDebug
+          else
+            echo "No Gradle wrapper found, using Gradle 8.13"
+            gradle --no-daemon assembleDebug
+          fi
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
           name: CoreCheck-debug-apk
-          path: app/build/outputs/apk/debug/*.apk
+          path: ${{ env.ROOT }}/app/build/outputs/apk/debug/*.apk
           if-no-files-found: error
+
+      - name: Upload build reports (on failure)
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-reports
+          path: ${{ env.ROOT }}/app/build/reports
+          if-no-files-found: ignore
